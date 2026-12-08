@@ -129,3 +129,98 @@ export async function chatStream(
   if (!finished) throw new Error('stream interrupted')
   return sessionId
 }
+
+export type RagSource = {
+  no: number
+  source: string
+  version: string
+  content: string
+}
+
+type RagStreamEvent = {
+  result?: unknown
+  status?: 'on' | 'off'
+  error?: string
+}
+
+function readSources(result: unknown): RagSource[] {
+  if (!Array.isArray(result)) return []
+  return result.flatMap((item) => {
+    if (!item || typeof item !== 'object') return []
+    const source = item as Partial<RagSource>
+    if (
+      typeof source.no !== 'number' ||
+      typeof source.source !== 'string' ||
+      typeof source.version !== 'string' ||
+      typeof source.content !== 'string'
+    ) {
+      return []
+    }
+    return [source as RagSource]
+  })
+}
+
+export async function langchainAskStream(
+  question: string,
+  onDelta: (chunk: string) => void,
+  signal?: AbortSignal,
+) {
+  const baseURL = import.meta.env.VITE_API_BASE_URL ?? '/api'
+  const params = new URLSearchParams({ question })
+  const response = await fetch(`${baseURL}/rag/langchain-ask?${params}`, {
+    method: 'POST',
+    headers: {
+      Accept: 'text/event-stream',
+    },
+    signal,
+  })
+
+  if (!response.ok || !response.body) {
+    throw new Error('stream failed')
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finished = false
+  let sources: RagSource[] = []
+
+  const consume = (frame: string) => {
+    const data = frame
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(line.startsWith('data: ') ? 6 : 5))
+      .join('\n')
+      .trim()
+
+    if (!data) return
+
+    const payload = JSON.parse(data) as RagStreamEvent
+    if (payload.error) throw new Error(payload.error)
+    if (payload.status === 'off') {
+      sources = readSources(payload.result)
+      finished = true
+      return
+    }
+    if (payload.status === 'on' && typeof payload.result === 'string' && payload.result) {
+      onDelta(payload.result)
+    }
+  }
+
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+    const frames = buffer.split('\n\n')
+    buffer = frames.pop() ?? ''
+
+    for (const frame of frames) consume(frame)
+    if (finished) return sources
+  }
+
+  buffer += decoder.decode().replace(/\r\n/g, '\n')
+  if (buffer.trim()) consume(buffer)
+  if (!finished) throw new Error('stream interrupted')
+  return sources
+}

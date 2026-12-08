@@ -16,11 +16,34 @@ import {
   type GetRef,
 } from 'antd'
 import { useEffect, useRef, useState } from 'react'
-import { chatStream, fetchChatHistory, type ChatTurn } from '@/lib/api.ts'
+import ReactMarkdown from 'react-markdown'
+import {
+  fetchChatHistory,
+  langchainAskStream,
+  type ChatTurn,
+  type RagSource,
+} from '@/lib/api.ts'
 
 const SESSION_ID = 'bba78e28-6f6a-4d61-b23f-12d40f9021df'
 
-type ChatMessage = ChatTurn & { id: string }
+type ChatMessage = ChatTurn & { id: string; sources?: RagSource[] }
+
+const MARKDOWN_BLOCK = /^(#{1,6} |[-*+] |\d+\. )/
+
+function prepareCitationMarkdown(content: string) {
+  const lines = content.split('\n')
+  const prepared: string[] = []
+  for (const line of lines) {
+    const previous = prepared[prepared.length - 1]
+    const startsBlock = MARKDOWN_BLOCK.test(line)
+    const previousIsBlock = previous != null && MARKDOWN_BLOCK.test(previous)
+    if (startsBlock && previous != null && previous !== '' && !previousIsBlock) {
+      prepared.push('')
+    }
+    prepared.push(line)
+  }
+  return prepared.join('\n')
+}
 
 const SUGGESTIONS = [
   '用三句话解释什么是大语言模型',
@@ -39,7 +62,6 @@ export default function Home() {
   const listRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<GetRef<typeof Input.TextArea>>(null)
   const abortRef = useRef<AbortController | null>(null)
-  const sessionRef = useRef<string | undefined>(SESSION_ID)
 
   useEffect(() => {
     let cancelled = false
@@ -94,7 +116,6 @@ export default function Home() {
     const controller = new AbortController()
     abortRef.current = controller
     const assistantId = crypto.randomUUID()
-    const sessionId = sessionRef.current
 
     setMessages((prev) => [
       ...prev,
@@ -104,7 +125,7 @@ export default function Home() {
     setError(undefined)
 
     try {
-      const nextSessionId = await chatStream(
+      const sources = await langchainAskStream(
         prompt,
         (chunk) => {
           setMessages((prev) =>
@@ -115,10 +136,14 @@ export default function Home() {
             ),
           )
         },
-        { sessionId, signal: controller.signal },
+        controller.signal,
       )
-      if (!controller.signal.aborted && nextSessionId) {
-        sessionRef.current = nextSessionId
+      if (!controller.signal.aborted && sources.length > 0) {
+        setMessages((prev) =>
+          prev.map((message) =>
+            message.id === assistantId ? { ...message, sources } : message,
+          ),
+        )
       }
     } catch (error) {
       if (controller.signal.aborted) return
@@ -164,7 +189,6 @@ export default function Home() {
 
   function clearChat() {
     abortRef.current?.abort()
-    sessionRef.current = undefined
     setMessages([])
     setError(undefined)
     setInput('')
@@ -312,15 +336,42 @@ export default function Home() {
                       <Spin size="small" />
                       <Typography.Text type="secondary">正在思考…</Typography.Text>
                     </Flex>
-                  ) : (
-                    <Typography.Paragraph
-                      style={{
-                        margin: 0,
-                        ...(isUser ? userBubble : assistantBubble),
-                      }}
-                    >
+                  ) : isUser ? (
+                    <Typography.Paragraph style={{ margin: 0, ...userBubble }}>
                       {message.content}
                     </Typography.Paragraph>
+                  ) : (
+                    <Flex vertical gap={8} style={assistantBubble}>
+                      <Typography.Paragraph
+                        style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+                      >
+                        {message.content}
+                      </Typography.Paragraph>
+                      {message.sources?.length ? (
+                        <Flex
+                          vertical
+                          gap={8}
+                          style={{
+                            borderTop: `1px solid ${token.colorBorderSecondary}`,
+                            paddingTop: 8,
+                          }}
+                        >
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                            引用
+                          </Typography.Text>
+                          {message.sources.map((source) => (
+                            <Flex key={source.no} vertical gap={2}>
+                              <Typography.Text style={{ fontSize: 13 }}>
+                                [{source.no}] {source.source} · {source.version}
+                              </Typography.Text>
+                              <div className="citation-markdown">
+                                <ReactMarkdown>{prepareCitationMarkdown(source.content)}</ReactMarkdown>
+                              </div>
+                            </Flex>
+                          ))}
+                        </Flex>
+                      ) : null}
+                    </Flex>
                   )}
                 </Flex>
               )
